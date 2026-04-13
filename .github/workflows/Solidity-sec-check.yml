@@ -1,0 +1,981 @@
+name: Solidity Security Check
+
+run-name: "Security scan for ${{ github.ref_name }} by @${{ github.actor }}"
+
+"on":
+  pull_request:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  security-scan:
+    name: Solidity Security Scan
+    runs-on: ubuntu-latest
+
+    steps:
+      # ─── SETUP ────────────────────────────────────────────────
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Detect Hardhat project directory
+        id: detect
+        shell: bash
+        run: |
+          set -e
+          CANDIDATES=("." "contracts" "smart-contracts" "packages/contracts" "src/contracts")
+          FOUND=""
+          for dir in "${CANDIDATES[@]}"; do
+            if [ -f "$dir/hardhat.config.js" ] || [ -f "$dir/hardhat.config.ts" ]; then
+              FOUND="$dir"; break
+            fi
+          done
+          if [ -z "$FOUND" ]; then
+            FOUND=$(find . -maxdepth 4 \( -name "hardhat.config.js" -o -name "hardhat.config.ts" \) | head -n 1 | sed 's|/hardhat.config\.[jt]s$||')
+          fi
+          if [ -z "$FOUND" ]; then echo "Nenhum projeto Hardhat encontrado."; exit 1; fi
+          FOUND="${FOUND#./}"
+          [ -z "$FOUND" ] && FOUND="."
+          echo "PROJECT_DIR=$FOUND" >> "$GITHUB_OUTPUT"
+          echo "Projeto detectado em: $FOUND"
+
+      - name: Detect project environment
+        id: env_detect
+        shell: bash
+        run: |
+          PROJECT_DIR="${{ steps.detect.outputs.PROJECT_DIR }}"
+          cd "$PROJECT_DIR"
+
+          if [ -f "package-lock.json" ]; then
+            echo "PKG_MANAGER=npm" >> "$GITHUB_OUTPUT"
+            echo "HAS_LOCKFILE=true" >> "$GITHUB_OUTPUT"
+            echo "Detectado: npm (package-lock.json)"
+            [ -f "yarn.lock" ] && echo "::notice::yarn.lock também presente — preferindo npm (HTTPS auth CI)"
+          elif [ -f "yarn.lock" ]; then
+            echo "PKG_MANAGER=yarn" >> "$GITHUB_OUTPUT"
+            echo "HAS_LOCKFILE=true" >> "$GITHUB_OUTPUT"
+            echo "Detectado: yarn"
+          elif [ -f "pnpm-lock.yaml" ]; then
+            echo "PKG_MANAGER=pnpm" >> "$GITHUB_OUTPUT"
+            echo "HAS_LOCKFILE=true" >> "$GITHUB_OUTPUT"
+            echo "Detectado: pnpm"
+          else
+            echo "PKG_MANAGER=npm" >> "$GITHUB_OUTPUT"
+            echo "HAS_LOCKFILE=false" >> "$GITHUB_OUTPUT"
+            echo "Nenhum lockfile, usando npm install"
+          fi
+
+          NODE_VER="18"
+          if [ -f "package.json" ]; then
+            NODE_VER=$(python3 -c "
+          import json,re
+          try:
+            eng=json.load(open('package.json')).get('engines',{}).get('node','')
+            m=re.search(r'(\d+)',eng)
+            v=int(m.group(1)) if m else 18
+            print(22 if v>=22 else 20 if v>=20 else 18)
+          except: print(18)
+          " 2>/dev/null || echo "18")
+          fi
+          echo "NODE_VERSION=$NODE_VER" >> "$GITHUB_OUTPUT"
+          echo "Node version: $NODE_VER"
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ steps.env_detect.outputs.NODE_VERSION }}
+
+      - name: Install dependencies
+        shell: bash
+        run: |
+          cd "${{ steps.detect.outputs.PROJECT_DIR }}"
+          PKG="${{ steps.env_detect.outputs.PKG_MANAGER }}"
+          echo "Package manager: $PKG"
+          if [ "$PKG" = "yarn" ]; then
+            yarn install --frozen-lockfile || yarn install
+          elif [ "$PKG" = "pnpm" ]; then
+            npm install -g pnpm
+            pnpm install --frozen-lockfile || pnpm install
+          else
+            if [ -f package-lock.json ]; then npm ci || npm install; else npm install; fi
+          fi
+
+      - name: Compile with Hardhat
+        shell: bash
+        run: |
+          cd "${{ steps.detect.outputs.PROJECT_DIR }}"
+          if npx hardhat compile; then
+            echo "Compilação OK"
+          else
+            echo "::warning::Compilação falhou. Limpando e reinstalando..."
+            rm -rf node_modules artifacts cache
+            rm -f package-lock.json
+            PKG="${{ steps.env_detect.outputs.PKG_MANAGER }}"
+            if [ "$PKG" = "yarn" ]; then yarn install
+            elif [ "$PKG" = "pnpm" ]; then pnpm install
+            else npm install; fi
+            npx hardhat compile
+          fi
+
+      # ─── TOOL 1: SOLHINT (linter, no compilation needed) ─────
+      - name: Run Solhint
+        id: solhint
+        continue-on-error: true
+        shell: bash
+        run: |
+          cd "${{ steps.detect.outputs.PROJECT_DIR }}"
+          npm install -g solhint 2>/dev/null || true
+
+          # Find .sol files: try contracts/, src/, or any dir with .sol
+          SOL_GLOB=""
+          for dir in contracts src; do
+            if [ -d "$dir" ] && find "$dir" -name "*.sol" -maxdepth 5 | head -1 | grep -q .; then
+              SOL_GLOB="$dir/**/*.sol"
+              break
+            fi
+          done
+          if [ -z "$SOL_GLOB" ]; then
+            FOUND_SOL=$(find . -name "*.sol" -not -path "*/node_modules/*" -not -path "*/artifacts/*" -not -path "*/cache/*" -maxdepth 5 | head -1)
+            if [ -n "$FOUND_SOL" ]; then
+              SOL_DIR=$(dirname "$FOUND_SOL" | sed 's|^\./||' | cut -d/ -f1)
+              SOL_GLOB="$SOL_DIR/**/*.sol"
+            fi
+          fi
+
+          if [ ! -f ".solhint.json" ]; then
+            cat > .solhint.json <<'SOLHINTCFG'
+          {
+            "extends": "solhint:recommended",
+            "rules": {
+              "compiler-version": ["warn", ">=0.8.0"],
+              "func-visibility": ["warn", { "ignoreConstructors": true }],
+              "not-rely-on-time": "warn",
+              "no-inline-assembly": "off",
+              "reason-string": "off",
+              "max-line-length": "off"
+            }
+          }
+          SOLHINTCFG
+          fi
+
+          echo "SOLHINT_STATUS=success" >> "$GITHUB_OUTPUT"
+          if command -v solhint &>/dev/null && [ -n "$SOL_GLOB" ]; then
+            echo "Solhint analisando: $SOL_GLOB"
+            solhint "$SOL_GLOB" -f json > solhint-report.json 2>solhint-stderr.log || true
+
+            # Validate JSON output
+            if [ ! -s solhint-report.json ] || ! python3 -c "import json;json.load(open('solhint-report.json'))" 2>/dev/null; then
+              echo '[]' > solhint-report.json
+              echo "::warning::Solhint produziu output inválido"
+            fi
+
+            SOLHINT_VER=$(solhint --version 2>/dev/null || echo "unknown")
+            echo "SOLHINT_VERSION=$SOLHINT_VER" >> "$GITHUB_OUTPUT"
+          else
+            echo '[]' > solhint-report.json
+            echo "SOLHINT_STATUS=skipped" >> "$GITHUB_OUTPUT"
+            echo "SOLHINT_VERSION=skipped" >> "$GITHUB_OUTPUT"
+            echo "::warning::Solhint: nenhum arquivo .sol encontrado ou ferramenta indisponível"
+          fi
+
+      # ─── TOOL 2: SLITHER (deep static analysis) ──────────────
+      - name: Install Slither
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          pip install slither-analyzer
+
+      - name: Run Slither
+        id: slither
+        continue-on-error: true
+        shell: bash
+        run: |
+          cd "${{ steps.detect.outputs.PROJECT_DIR }}"
+          SLITHER_VER=$(slither --version 2>&1 || echo "unknown")
+          echo "SLITHER_VERSION=$SLITHER_VER" >> "$GITHUB_OUTPUT"
+
+          # Clean artifacts to avoid "source out of sync" errors
+          npx hardhat clean 2>/dev/null || true
+
+          slither . \
+            --filter-paths "node_modules|test|tests|lib|artifacts|cache|typechain|coverage|dist|build" \
+            --json slither-report.json \
+            --sarif slither.sarif 2>slither-stderr.log || true
+
+          # Detect crash vs real results
+          if [ ! -f slither-report.json ] || [ ! -s slither-report.json ]; then
+            echo '{"success":false,"error":"JSON not generated","results":{"detectors":[]}}' > slither-report.json
+            echo "SLITHER_STATUS=crash" >> "$GITHUB_OUTPUT"
+            echo "::error::Slither não gerou JSON"
+          elif ! python3 -c "import json;json.load(open('slither-report.json'))" 2>/dev/null; then
+            echo '{"success":false,"error":"Invalid JSON","results":{"detectors":[]}}' > slither-report.json
+            echo "SLITHER_STATUS=crash" >> "$GITHUB_OUTPUT"
+            echo "::error::Slither gerou JSON inválido"
+          else
+            SUCCESS=$(python3 -c "import json;print(json.load(open('slither-report.json')).get('success',False))" 2>/dev/null || echo "False")
+            DETECTORS=$(python3 -c "import json;print(len(json.load(open('slither-report.json')).get('results',{}).get('detectors',[])))" 2>/dev/null || echo "0")
+            HAS_ERROR=$(grep -ci "error\|exception\|traceback" slither-stderr.log 2>/dev/null || echo "0")
+
+            if [ "$SUCCESS" = "False" ] || ([ "$DETECTORS" = "0" ] && [ "$HAS_ERROR" -gt 0 ]); then
+              echo "SLITHER_STATUS=crash" >> "$GITHUB_OUTPUT"
+              echo "::error::Slither falhou na análise. Ver logs."
+              head -30 slither-stderr.log 2>/dev/null || true
+            else
+              echo "SLITHER_STATUS=success" >> "$GITHUB_OUTPUT"
+              echo "Slither: $DETECTORS findings"
+            fi
+          fi
+
+      # ─── TOOL 3: ADERYN (complementary static analysis) ──────
+      - name: Install and run Aderyn
+        id: aderyn
+        continue-on-error: true
+        shell: bash
+        run: |
+          cd "${{ steps.detect.outputs.PROJECT_DIR }}"
+
+          # Try multiple install methods
+          if ! command -v aderyn &>/dev/null; then
+            echo "Tentando instalar Aderyn via npm..."
+            npm install -g @cyfrin/aderyn 2>/dev/null || true
+          fi
+          if ! command -v aderyn &>/dev/null; then
+            echo "Tentando instalar Aderyn via curl..."
+            curl -sSfL https://github.com/cyfrin/aderyn/releases/latest/download/aderyn-installer.sh 2>/dev/null | bash 2>/dev/null || true
+            export PATH="$HOME/.cyfrin/bin:$PATH"
+          fi
+
+          ADERYN_VER=$(aderyn --version 2>/dev/null || echo "not-installed")
+          echo "ADERYN_VERSION=$ADERYN_VER" >> "$GITHUB_OUTPUT"
+
+          if command -v aderyn &>/dev/null; then
+            # Aderyn needs compiled artifacts — ensure they exist
+            npx hardhat compile 2>/dev/null || true
+
+            aderyn . -o aderyn-report.json 2>aderyn-stderr.log || true
+            aderyn . -o aderyn.sarif 2>/dev/null || true
+
+            if [ -f aderyn-report.json ] && [ -s aderyn-report.json ] && python3 -c "import json;json.load(open('aderyn-report.json'))" 2>/dev/null; then
+              echo "ADERYN_STATUS=success" >> "$GITHUB_OUTPUT"
+              echo "Aderyn concluído"
+            else
+              echo '{}' > aderyn-report.json
+              echo "ADERYN_STATUS=crash" >> "$GITHUB_OUTPUT"
+              echo "::warning::Aderyn executou mas não gerou relatório válido"
+              head -20 aderyn-stderr.log 2>/dev/null || true
+            fi
+          else
+            echo '{}' > aderyn-report.json
+            echo "ADERYN_STATUS=skipped" >> "$GITHUB_OUTPUT"
+            echo "::warning::Aderyn não disponível — pulando"
+          fi
+
+      # ─── HTML REPORT GENERATOR ───────────────────────────────
+      - name: Write unified HTML generator
+        shell: bash
+        run: |
+          cat > security_report.py <<'PYEOF'
+          from __future__ import annotations
+          import json, re, sys
+          from collections import Counter, defaultdict
+          from datetime import datetime, timezone
+          from html import escape
+          from pathlib import Path
+          from typing import Any
+
+          # ─── CONSTANTS ─────────────────────────────────────────
+          SEVERITY_ORDER = {"High":4,"Medium":3,"Low":2,"Informational":1,"Unknown":0}
+          CONFIDENCE_ORDER = {"High":3,"Medium":2,"Low":1,"Informational":0,"Unknown":0}
+          SEV_PT = {"High":"Alto","Medium":"Médio","Low":"Baixo","Informational":"Informativo","Unknown":"Desconhecido"}
+          CONF_PT = {"High":"Alta","Medium":"Média","Low":"Baixa","Informational":"Informativa","Unknown":"Desconhecida"}
+          SEV_COLOR = {"High":"#ef4444","Medium":"#f59e0b","Low":"#22c55e","Informational":"#60a5fa","Unknown":"#94a3b8"}
+
+          P0 = {"reentrancy-eth","controlled-delegatecall","unprotected-upgrade","suicidal","arbitrary-send-eth","reentrancy-balance"}
+          P1 = {"unchecked-transfer","unchecked-lowlevel","delegatecall-loop","reentrancy-unlimited-gas","reentrancy-no-eth","reentrancy-events","reentrancy-benign","arbitrary-send-erc20","low-level-calls","return-bomb","arbitrary-send-erc20-permit","msg-value-loop","incorrect-return","incorrect-exp","return-leave"}
+          P2 = {"erc20-interface","incorrect-equality","locked-ether","uninitialized-local","write-after-write","timestamp","calls-loop","missing-zero-check","incorrect-modifier","uninitialized-state","tautology"}
+          NOISE = {"naming-convention","immutable-states","redundant-statements","constable-states","too-many-digits","boolean-equal","assembly","dead-code","unused-state","unused-return","missing-inheritance","solc-version"}
+
+          GUIDANCE = {
+            "reentrancy-eth":{"why":"Chamada externa antes de atualizar estado. Permite que o contrato chamado re-entre e drene fundos repetidamente.","fix":["Aplicar padrão Checks-Effects-Interactions: mova toda atualização de estado para ANTES da chamada externa.","Adicionar modifier nonReentrant do OpenZeppelin ReentrancyGuard.","Substituir .call{value:}() por padrão pull-payment quando possível.","Revisar se há mais de um ponto de escrita de estado após a chamada."],"cat":"Vulnerabilidade crítica"},
+            "controlled-delegatecall":{"why":"delegatecall executa código externo no contexto de storage do contrato. Se alvo ou payload forem controlados pelo chamador, é possível sobrescrever storage e assumir o contrato.","fix":["Nunca permitir que o endereço-alvo do delegatecall venha de input do usuário.","Se for proxy, usar padrão ERC-1967 com storage slot fixo para implementation address.","Restringir quem pode chamar a função com onlyOwner ou access control.","Considerar usar UUPSUpgradeable ou TransparentUpgradeableProxy do OpenZeppelin."],"cat":"Vulnerabilidade crítica"},
+            "unprotected-upgrade":{"why":"Contrato upgradeable sem proteção no initialize() pode ser inicializado por qualquer pessoa. Atacante pode assumir ownership ou destruir a implementação.","fix":["Adicionar modifier initializer do OpenZeppelin no initialize().","Adicionar _disableInitializers() no construtor da implementação.","Garantir que upgrade só é chamável por admin via access control (onlyOwner/onlyRole).","Testar: tentar chamar initialize() duas vezes e tentar chamar como não-owner."],"cat":"Vulnerabilidade crítica"},
+            "suicidal":{"why":"Função com selfdestruct/SELFDESTRUCT sem access control permite que qualquer pessoa destrua o contrato permanentemente, perdendo fundos e quebrando integrações.","fix":["Remover selfdestruct completamente se não for estritamente necessário (deprecated desde EIP-6049).","Se necessário, proteger com onlyOwner + timelock + require de confirmação.","Em contratos proxy, NUNCA usar selfdestruct na implementação.","Adicionar teste que valide que apenas o owner consegue chamar."],"cat":"Vulnerabilidade crítica"},
+            "arbitrary-send-eth":{"why":"Função envia ETH para endereço que pode ser controlado/manipulado. Pode permitir desvio de fundos do contrato.","fix":["Validar o destinatário com whitelist ou require explícito de ownership.","Adicionar access control (onlyOwner/onlyRole) em funções de withdraw/sweep.","Considerar padrão pull-payment: beneficiário chama withdraw() ao invés do contrato enviar.","Auditar todas as funções payable e de resgate."],"cat":"Vulnerabilidade crítica"},
+            "unchecked-transfer":{"why":"O retorno bool de transfer()/transferFrom() é ignorado. Alguns tokens (USDT, BNB) não revertem em falha — apenas retornam false. O contrato continua executando como se a transferência tivesse sido bem-sucedida.","fix":["Usar SafeERC20.safeTransfer() e SafeERC20.safeTransferFrom() do OpenZeppelin.","Ou checar explicitamente: require(token.transfer(to, amount), 'transfer failed').","Testar com tokens que retornam false (mock token sem revert)."],"cat":"Segurança relevante"},
+            "unchecked-lowlevel":{"why":"Chamadas .call(), .send() e .delegatecall() retornam (bool success, bytes data). Ignorar o bool pode mascarar falhas silenciosas.","fix":["Sempre checar: (bool ok, ) = addr.call{value: x}(''); require(ok, 'call failed').","Preferir .transfer() para envios simples de ETH (embora tenha limite de 2300 gas).","Para chamadas complexas, usar interface tipada quando possível."],"cat":"Segurança relevante"},
+            "low-level-calls":{"why":"Chamadas .call/.delegatecall/.staticcall não checam existência do contrato-alvo e não validam tipos. Mais propensas a erros que chamadas via interface.","fix":["Substituir por chamada tipada via interface quando possível: IContract(addr).func().","Se low-level for necessário, checar que o endereço tem código: require(addr.code.length > 0).","Documentar a justificativa para uso de low-level no código."],"cat":"Segurança relevante"},
+            "reentrancy-no-eth":{"why":"Reentrada que não envolve ETH mas pode manipular estado de tokens, NFTs, contadores ou lógica de negócio.","fix":["Aplicar Checks-Effects-Interactions mesmo sem ETH envolvido.","Adicionar ReentrancyGuard em funções que alteram estado + fazem chamada externa.","Revisar se callbacks (onERC721Received, etc.) podem explorar estado intermediário."],"cat":"Segurança relevante"},
+            "reentrancy-benign":{"why":"Reentrada detectada mas sem impacto financeiro direto aparente. Ainda assim merece revisão porque pode se tornar explorável com mudanças futuras.","fix":["Confirmar que nenhum estado sensível (balanço, ownership, nonce) é afetado.","Adicionar ReentrancyGuard preventivamente — custo de gas mínimo.","Documentar no código por que a reentrada é considerada segura neste caso."],"cat":"Segurança relevante"},
+            "reentrancy-events":{"why":"Evento emitido antes de completar atualização de estado. Em reentrada, logs ficam inconsistentes com o estado real — pode confundir indexadores e frontends.","fix":["Mover emit para DEPOIS de todas as alterações de estado.","Seguir a ordem: checks → effects → events → interactions."],"cat":"Segurança relevante"},
+            "arbitrary-send-erc20":{"why":"transferFrom() usa um 'from' que não é msg.sender. Pode gastar a aprovação de um terceiro sem sua intenção.","fix":["Usar msg.sender como from em transferFrom() para tokens depositados pelo chamador.","Se precisar de from arbitrário, validar com allowance explícita e documentar o fluxo."],"cat":"Segurança relevante"},
+            "return-bomb":{"why":"Chamada externa pode retornar payload enorme (return bomb), consumindo todo gas disponível na cópia do returndata para memória.","fix":["Usar assembly para limitar bytes copiados: returndatacopy com tamanho fixo.","Ou usar excessivelySafeCall do Nomad/LayerZero que limita returndata.","Definir limite máximo esperado de retorno para cada chamada."],"cat":"Segurança relevante"},
+            "erc20-interface":{"why":"Implementação do ERC20 com assinaturas de função incorretas. Carteiras, DEXs e ferramentas esperam a interface padrão e vão falhar.","fix":["Herdar de @openzeppelin/contracts/token/ERC20/ERC20.sol em vez de implementar manualmente.","Conferir conformidade com EIP-20: transfer(address,uint256) returns (bool), etc.","Testar com ferramentas de conformidade ERC20."],"cat":"Requer contexto"},
+            "incorrect-equality":{"why":"Comparação estrita (==) com balanço ou valores que podem ser manipulados (via selfdestruct ou transferência direta). Lógica pode ser contornada.","fix":["Substituir == por >= onde fizer sentido: require(balance >= amount) em vez de require(balance == amount).","Evitar depender de address(this).balance exato — pode ser alterado externamente.","Usar variáveis internas de contabilidade em vez de balanço real."],"cat":"Requer contexto"},
+            "locked-ether":{"why":"Contrato tem receive()/fallback() payable mas nenhuma função para retirar ETH. Fundos enviados ficam presos permanentemente.","fix":["Se intencional: documentar explicitamente que o contrato retém ETH por design.","Se bug: adicionar função withdraw() protegida com onlyOwner.","Remover payable se o contrato não deveria aceitar ETH."],"cat":"Requer contexto"},
+            "uninitialized-state":{"why":"Variável de estado usada sem inicialização explícita. Solidity usa default (0, false, address(0)), o que pode ser correto ou pode ser um bug.","fix":["Confirmar que o valor default da linguagem é intencional para esta variável.","Se não for intencional: inicializar no construtor ou na declaração.","Para endereços: validar com require(addr != address(0)) antes de usar."],"cat":"Requer contexto"},
+            "uninitialized-local":{"why":"Variável local declarada mas usada antes de receber valor. Pode indicar lógica incompleta ou dependência indevida de zero-default.","fix":["Atribuir valor explícito antes do primeiro uso.","Se o default (0) é intencional, adicionar comentário explicando.","Adicionar teste cobrindo o fluxo onde esta variável é usada."],"cat":"Requer contexto"},
+            "timestamp":{"why":"block.timestamp é definido pelo minerador/validador com margem de ~15 segundos. Não deve ser usado para lógica que exige precisão ou aleatoriedade.","fix":["OK para timeouts longos (dias/semanas), locking periods e vesting.","Evitar para: loterias, sorteios, decisões financeiras de curto prazo.","Se precisar de tempo confiável, considerar oracle (Chainlink Automation)."],"cat":"Requer contexto"},
+            "calls-loop":{"why":"Chamada externa dentro de loop: se um destinatário reverter, bloqueia todos os outros. Gas pode exceder o limit do bloco.","fix":["Usar padrão pull em vez de push: cada beneficiário chama withdraw() individualmente.","Se loop for necessário: tratar falhas individuais com try/catch, limitar iterações.","Considerar batch processing com paginação."],"cat":"Requer contexto"},
+            "missing-zero-check":{"why":"Endereço recebido como parâmetro sem validação != address(0). ETH ou tokens podem ser enviados para endereço nulo e perdidos.","fix":["Adicionar: require(addr != address(0), 'zero address') no início da função.","Para múltiplos parâmetros de endereço, validar todos.","Em setters de admin/owner, essa validação é especialmente crítica."],"cat":"Requer contexto"},
+            "naming-convention":{"why":"Identificador fora do padrão Solidity: variáveis em mixedCase, constantes em UPPER_CASE, contratos em PascalCase.","fix":["Renomear seguindo o Style Guide oficial do Solidity.","Configurar linter (Solhint) para aplicar automaticamente.","Não é risco de segurança, mas facilita leitura e revisão."],"cat":"Estilo"},
+            "immutable-states":{"why":"Variável de estado atribuída apenas no construtor poderia ser immutable. Economiza ~2100 gas por leitura (SLOAD evitado).","fix":["Trocar: uint256 public fee; → uint256 public immutable fee;","immutable é gravado diretamente no bytecode, eliminando storage read."],"cat":"Otimização"},
+            "constable-states":{"why":"Variável de estado com valor fixo que nunca muda. Pode ser constant para economia de gas.","fix":["Trocar: uint256 public MAX = 100; → uint256 public constant MAX = 100;","constant é resolvido em tempo de compilação, sem custo de SLOAD."],"cat":"Otimização"},
+            "redundant-statements":{"why":"Expressão sem efeito colateral no código. Pode ser resto de debug ou lógica esquecida.","fix":["Remover a expressão se for código morto.","Se tinha propósito, completar a lógica (ex: variável = expressão)."],"cat":"Qualidade"},
+            "solc-version":{"why":"Versão do compilador pode ter bugs conhecidos, ou pragma muito permissivo (^0.8.0) permite compilar com versão vulnerável.","fix":["Fixar pragma: pragma solidity 0.8.24; (sem ^).","Usar versão estável recente sem bugs conhecidos: 0.8.24+.","Consultar: https://github.com/ethereum/solidity/blob/develop/docs/bugs_by_version.json"],"cat":"Configuração"},
+            "unused-return":{"why":"Retorno de chamada externa ignorado. Se o retorno indica sucesso/falha, ignorá-lo pode mascarar erros.","fix":["Capturar e checar: bool ok = contract.call(); require(ok).","Se o retorno não importa, descartar explicitamente: (, ) = contract.call();"],"cat":"Qualidade"},
+            "unused-state":{"why":"Variável de estado declarada mas nunca lida. Ocupa storage slot e custa gas no deploy (SSTORE).","fix":["Remover a variável se não for necessária.","Se for necessária no futuro, adicionar TODO e manter comentada."],"cat":"Qualidade"},
+            "dead-code":{"why":"Função interna que nunca é chamada. Pode ser lógica esquecida ou resto de refatoração.","fix":["Remover se não for necessária — reduz bytecode e custo de deploy.","Se deveria ser chamada, corrigir o fluxo que a ignora."],"cat":"Qualidade"},
+            "too-many-digits":{"why":"Literal numérico com muitos dígitos (ex: 1000000000000000000) é difícil de ler e propenso a erro de contagem.","fix":["Usar constante nomeada: uint256 constant ONE_ETHER = 1 ether; ou 1e18.","Solidity suporta separadores: 1_000_000_000_000_000_000."],"cat":"Qualidade"},
+            "boolean-equal":{"why":"Comparação explícita com true/false é redundante: if (x == true) é igual a if (x).","fix":["Substituir if (x == true) por if (x) e if (x == false) por if (!x)."],"cat":"Estilo"},
+            "assembly":{"why":"Uso de assembly inline. Funcional e às vezes necessário para otimização, mas reduz legibilidade e aumenta risco de erros sutis.","fix":["Documentar cada bloco assembly com comentário explicando o objetivo.","Cobrir com testes extensivos incluindo edge cases.","Considerar se uma alternativa em Solidity puro não seria suficiente."],"cat":"Informativo"},
+            "missing-inheritance":{"why":"Contrato implementa as funções de uma interface mas não declara 'is Interface'. Perde checagem de conformidade em tempo de compilação.","fix":["Adicionar: contract MyToken is IERC20 {{ ... }}","Garante que o compilador valida que todas as funções obrigatórias existem."],"cat":"Qualidade"},
+            "write-after-write":{"why":"Variável recebe valor e logo depois é sobrescrita sem leitura entre as duas escritas. Indica lógica redundante.","fix":["Remover a primeira atribuição se o valor nunca é usado.","Se ambas são necessárias, revisar o fluxo — pode haver bug lógico."],"cat":"Requer contexto"},
+            "tautology":{"why":"Comparação que é sempre verdadeira (uint >= 0) ou sempre falsa. Indica lógica morta ou bug.","fix":["Se é always-true: remover a condição, simplificar o código.","Se é always-false: o bloco nunca executa — pode ser bug.","Para uint >= 0: remover, pois uint é sempre >= 0 por definição."],"cat":"Requer contexto"},
+            "incorrect-modifier":{"why":"Modifier com lógica que pode não executar o corpo da função ou executá-lo múltiplas vezes.","fix":["Garantir que o modifier tem exatamente um _; no caminho de execução correto.","Testar com cenário de acesso autorizado e não autorizado."],"cat":"Requer contexto"},
+          }
+          FALLBACK = {"why":"Padrão que merece revisão.","fix":["Revisar.","Testar."],"cat":"Requer revisão"}
+
+          def classify(d):
+            if d in P0 or d in P1: return "security"
+            if d in NOISE: return "quality"
+            return "contextual"
+
+          def op_priority(d,sev):
+            if d in P0: return "P0"
+            if d in P1: return "P1"
+            if d in P2: return "P2"
+            if d in NOISE: return "P3"
+            if sev=="High": return "P1"
+            if sev=="Medium": return "P2"
+            return "P3"
+
+          def best_loc(elements):
+            for el in elements or []:
+              sm=el.get("source_mapping") or {}
+              p=sm.get("filename_relative") or sm.get("filename_absolute")
+              lines=sm.get("lines") or []
+              if p and lines: return f"{p}:{lines[0]}"
+              if p: return p
+            return "-"
+
+          def extract_cf(desc,elements):
+            for el in elements or []:
+              t=(el.get("type") or "").lower(); n=(el.get("name") or "").strip()
+              if t=="function" and n:
+                par=(el.get("type_specific_fields") or {}).get("parent",{})
+                c=(par.get("name") or "-").strip()
+                return (c if c and not c.isdigit() else "-"),n
+              if t=="contract" and n: return (n if not n.isdigit() else "-"),"(contract)"
+            m=re.search(r"([A-Za-z_]\w*)\.([A-Za-z_]\w*(?:\([^)]*\))?)",desc)
+            if m: return m.group(1),m.group(2)
+            return "-","-"
+
+          def md2html(md):
+            if not md.strip(): return ""
+            t=escape(md)
+            t=re.sub(r'\[([^\]]+)\]\(([^)]+)\)',r'<a href="\2" target="_blank">\1</a>',t)
+            t=re.sub(r'`([^`]+)`',r'<code>\1</code>',t)
+            return t.replace('\n','<br/>')
+
+          def wiki(d): return f"https://github.com/crytic/slither/wiki/Detector-Documentation#{d}"
+
+          def github_link(location, meta):
+            """Build https://github.com/repo/blob/sha/file#Lline from location string."""
+            repo=meta.get("repo",""); sha=meta.get("sha","")
+            if not repo or not sha or location=="-": return ""
+            parts=location.split(":")
+            filepath=parts[0].strip()
+            if not filepath or filepath=="-": return ""
+            # Remove leading ./ if present
+            filepath=filepath.lstrip("./")
+            line=parts[1].strip() if len(parts)>1 and parts[1].strip().isdigit() else ""
+            url=f"https://github.com/{repo}/blob/{sha}/{filepath}"
+            if line: url+=f"#L{line}"
+            return url
+
+          # ─── PARSE TOOLS ───────────────────────────────────────
+          def safe_read_json(path):
+            """Read JSON file safely, return empty dict/list on any failure."""
+            try:
+              p=Path(path)
+              if not p.exists() or p.stat().st_size==0: return None
+              return json.loads(p.read_text(encoding="utf-8"))
+            except: return None
+
+          def parse_slither(path):
+            raw=safe_read_json(path)
+            if not raw or not isinstance(raw,dict): return [],False
+            try:
+              success=raw.get("success",False)
+              dets=raw.get("results",{}).get("detectors",[]) or []
+              findings=[]
+              for i,d in enumerate(dets,1):
+                try:
+                  chk=d.get("check","unknown"); imp=d.get("impact","Unknown"); conf=d.get("confidence","Unknown")
+                  desc=d.get("description","").strip(); md=(d.get("markdown","") or "").strip()
+                  els=d.get("elements",[]) or []
+                  c,f=extract_cf(desc,els); loc=best_loc(els)
+                  cat=classify(chk); pri=op_priority(chk,imp)
+                  g=GUIDANCE.get(chk,FALLBACK)
+                  findings.append({"id":i,"detector":chk,"severity":imp if imp in SEV_PT else "Unknown",
+                    "confidence":conf if conf in CONF_PT else "Unknown","contract":c,"function":f,
+                    "location":loc,"description":desc,"markdown_html":md2html(md),
+                    "why":g["why"],"fix":g["fix"],"cat_label":g.get("cat",""),
+                    "category":cat,"priority":pri,"wiki":wiki(chk),"source":"Slither"})
+                except: continue
+              return findings,success
+            except: return [],False
+
+          def parse_aderyn(path):
+            raw=safe_read_json(path)
+            if not raw or not isinstance(raw,dict): return []
+            try:
+              findings=[]
+              idx=1
+              for severity_key,sev_label in [("critical_issues","High"),("high_issues","High"),("medium_issues","Medium"),("low_issues","Low"),("nc_issues","Informational")]:
+                section=raw.get(severity_key,{})
+                if not isinstance(section,dict): continue
+                issues=section.get("issues",[]) or []
+                for iss in issues:
+                  try:
+                    title=iss.get("title","Unknown")
+                    desc=iss.get("description","")
+                    instances=iss.get("instances",[]) or []
+                    if not instances:
+                      instances=[{}]
+                    for inst in instances:
+                      c_path=inst.get("contract_path","") or ""
+                      src=inst.get("src","") or inst.get("src_char","") or ""
+                      loc=f"{c_path}:{src}" if c_path and src else c_path or "-"
+                      contract="-"
+                      m=re.search(r"([A-Za-z_]\w*)\.sol",c_path)
+                      if m: contract=m.group(1)
+                      pri_map={"High":"P1","Medium":"P2","Low":"P2","Informational":"P3"}
+                      cat_map={"High":"security","Medium":"contextual","Low":"contextual","Informational":"quality"}
+                      findings.append({"id":idx,"detector":title,"severity":sev_label,
+                        "confidence":"High","contract":contract,"function":"-","location":loc,
+                        "description":desc,"markdown_html":"","why":desc[:300] if desc else "Detectado pelo Aderyn.",
+                        "fix":["Revisar o padrão detectado.","Validar no contexto do contrato."],
+                        "cat_label":"Aderyn","category":cat_map.get(sev_label,"contextual"),
+                        "priority":pri_map.get(sev_label,"P2"),"wiki":"","source":"Aderyn"})
+                      idx+=1
+                  except: continue
+              return findings
+            except: return []
+
+          def parse_solhint(path):
+            raw=safe_read_json(path)
+            if not raw: return []
+            if not isinstance(raw,list): return []
+            try:
+              findings=[]
+              idx=1
+              for file_result in raw:
+                try:
+                  if not isinstance(file_result,dict): continue
+                  filepath=file_result.get("filePath","") or ""
+                  reports=file_result.get("reports",file_result.get("messages",file_result.get("errorCount",[])))
+                  if not isinstance(reports,list): continue
+                  for r in reports:
+                    if not isinstance(r,dict): continue
+                    sev_num=r.get("severity",1)
+                    sev="High" if sev_num>=3 else "Medium" if sev_num==2 else "Informational"
+                    rule=r.get("ruleId",r.get("rule","unknown")) or "unknown"
+                    msg=r.get("message","")
+                    line=r.get("line",0)
+                    loc=f"{filepath}:{line}" if filepath and line else filepath or "-"
+                    contract="-"
+                    m=re.search(r"([A-Za-z_]\w*)\.sol",filepath)
+                    if m: contract=m.group(1)
+                    findings.append({"id":idx,"detector":rule,"severity":sev,"confidence":"High",
+                      "contract":contract,"function":"-","location":loc,"description":msg,
+                      "markdown_html":"","why":msg,"fix":["Seguir a regra indicada pelo linter."],
+                      "cat_label":"Linter","category":"quality","priority":"P3",
+                      "wiki":"","source":"Solhint"})
+                    idx+=1
+                except: continue
+              return findings
+            except: return []
+
+          # ─── SCORING ───────────────────────────────────────────
+          def score(f):
+            op={"P0":400,"P1":300,"P2":200,"P3":100}.get(f["priority"],0)
+            sv=SEVERITY_ORDER.get(f["severity"],0)*20
+            return op+sv
+
+          # ─── BUILD HTML ────────────────────────────────────────
+          def badge(text,color):
+            return f'<span class="badge" style="--bc:{color}">{escape(text)}</span>'
+
+          def opt(vals):
+            return '<option value="">Todos</option>'+"".join(f'<option value="{escape(v)}">{escape(v)}</option>' for v in vals)
+
+          def build_html(findings, tool_status, meta):
+            findings.sort(key=lambda x:(-score(x),-SEVERITY_ORDER.get(x["severity"],0),x["detector"]))
+            total=len(findings)
+            pc=Counter(f["priority"] for f in findings)
+            cc=Counter(f["category"] for f in findings)
+            sc=Counter(f["severity"] for f in findings)
+            src_counts=Counter(f["source"] for f in findings)
+            p0p1=pc.get("P0",0)+pc.get("P1",0)
+            sec_t=cc.get("security",0);ctx_t=cc.get("contextual",0);qual_t=cc.get("quality",0)
+
+            det_names=sorted(set(f["detector"] for f in findings))
+            con_names=sorted(set(f["contract"] for f in findings if f["contract"]!="-"))
+            sources=sorted(set(f["source"] for f in findings))
+
+            # Tool health banners
+            health_html=""
+            for tool,status in tool_status.items():
+              if status=="crash":
+                health_html+=f'<div class="crash-box">⚠ <strong>{escape(tool)}</strong> falhou durante a análise. Os resultados podem estar incompletos. Verifique os logs do pipeline.</div>'
+              elif status=="skipped":
+                health_html+=f'<div class="skip-box">ℹ <strong>{escape(tool)}</strong> foi pulado neste scan.</div>'
+
+            # Hero
+            if p0p1==0 and not any(s=="crash" for s in tool_status.values()):
+              hero_banner='<div class="clean-box">Nenhum finding de alta prioridade operacional (P0/P1) detectado.</div>'
+            elif any(s=="crash" for s in tool_status.values()):
+              hero_banner=f'<div class="warn-box"><strong>Análise parcial.</strong> Uma ou mais ferramentas falharam. {p0p1} finding(s) P0/P1 dos dados disponíveis.</div>'
+            else:
+              hero_banner=f'<div class="alert-box"><strong>Foco imediato:</strong> {p0p1} finding(s) P0/P1. Comece por eles.</div>'
+
+            # Top actions
+            top_actions=[]
+            seen=set()
+            for f in findings:
+              if f["priority"] not in ("P0","P1") or f["detector"] in seen: continue
+              seen.add(f["detector"])
+              top_actions.append(f)
+              if len(top_actions)>=5: break
+
+            if top_actions:
+              top_html="".join(f'<a href="#" onclick="goTo(\'f-{a["source"]}-{a["id"]}\');return false" class="action-card"><div class="action-head">{badge(a["priority"],"var(--"+a["priority"].lower()+")")} <strong>{escape(a["detector"])}</strong> <span class="muted">{escape(a["source"])}</span></div><div class="muted small">{escape(a["contract"])} · {escape(a["location"][:60])}</div></a>' for a in top_actions)
+            else:
+              top_html='<div class="clean-box">Nenhum finding P0/P1.</div>'
+
+            # Meta
+            meta_parts=[]
+            if meta.get("repo"): meta_parts.append(f'<code>{escape(meta["repo"])}</code>')
+            if meta.get("branch"): meta_parts.append(f'Branch: <code>{escape(meta["branch"])}</code>')
+            if meta.get("sha"): meta_parts.append(f'Commit: <code>{escape(meta["sha"][:8])}</code>')
+            for tool,ver in [("Slither",meta.get("slither_ver","")),("Aderyn",meta.get("aderyn_ver","")),("Solhint",meta.get("solhint_ver",""))]:
+              if ver and ver!="unknown": meta_parts.append(f'{tool} {escape(ver)}')
+            meta_parts.append(datetime.now(timezone.utc).strftime("%d/%m/%Y %H:%M UTC"))
+            meta_line=" · ".join(meta_parts)
+
+            # Cards
+            security_f=[f for f in findings if f["category"]=="security"]
+            context_f=[f for f in findings if f["category"]=="contextual"]
+            quality_f=[f for f in findings if f["category"]=="quality"]
+
+            def card(f):
+              sev=f["severity"]; pri=f["priority"]
+              fix_html="".join(f"<li>{escape(x)}</li>" for x in f["fix"])
+              md=f'<div class="panel"><h3>Detalhes</h3><div class="md-content">{f["markdown_html"]}</div></div>' if f["markdown_html"] else ""
+              wiki_link=f'<a href="{f["wiki"]}" target="_blank" class="wiki-link">Docs ↗</a>' if f["wiki"] else ""
+              gh=github_link(f["location"],meta)
+              loc_html=f'<a href="{gh}" target="_blank" rel="noopener" title="Abrir no GitHub">{escape(f["location"])}</a>' if gh else f'<code>{escape(f["location"])}</code>'
+              return f'''<section class="card finding-card" id="f-{f["source"]}-{f["id"]}" data-severity="{escape(sev)}" data-priority="{escape(pri)}" data-detector="{escape(f["detector"])}" data-contract="{escape(f["contract"])}" data-category="{escape(f["category"])}" data-source="{escape(f["source"])}">
+                <details class="finding-details"><summary><div class="card-head"><div>
+                  <div class="kicker">{escape(f["detector"])} <span class="cat-label">{escape(f.get("cat_label",""))}</span></div>
+                  <h2>{escape(f["contract"])}.{escape(f["function"])}</h2></div>
+                  <div class="badge-row">{badge(f["source"],"var(--accent)")} {badge(pri,"var(--"+pri.lower()+")")} {badge(SEV_PT.get(sev,sev),SEV_COLOR.get(sev,"#94a3b8"))}</div>
+                </div></summary>
+                <div class="meta-grid">
+                  <div><span class="ml">Local</span>{loc_html}</div>
+                  <div><span class="ml">Confiança</span>{CONF_PT.get(f["confidence"],f["confidence"])}</div>
+                </div>
+                <div class="grid">
+                  <div class="panel"><h3>Por que importa</h3><p>{escape(f["why"])}</p></div>
+                  <div class="panel"><h3>Como corrigir</h3><ul>{fix_html}</ul></div>
+                </div>
+                <div class="grid">
+                  <div class="panel"><h3>Descrição</h3><pre>{escape(f["description"])}</pre></div>
+                  {md}
+                </div>
+                <div class="card-footer"><span class="muted small">Fonte: {escape(f["source"])}</span>{wiki_link}</div>
+              </details></section>'''
+
+            sec_cards="".join(card(f) for f in security_f)
+            ctx_cards="".join(card(f) for f in context_f)
+            qual_cards="".join(card(f) for f in quality_f)
+
+            empty='<p class="muted" style="padding:14px">Nenhum finding nesta categoria.</p>'
+
+            return f'''<!DOCTYPE html>
+          <html lang="pt-BR"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
+          <title>Solidity Security Report</title>
+          <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;700&family=Source+Sans+3:wght@400;600;700;900&display=swap" rel="stylesheet"/>
+          <style>
+          :root{{--bg:#0a0e1a;--sf:#111827;--sf2:#1a2236;--sf3:#0f172a;--tx:#e2e8f0;--mt:#8896b3;--ln:#1e2d4a;--accent:#60a5fa;
+            --high:#ef4444;--medium:#f59e0b;--low:#22c55e;--info:#60a5fa;--p0:#ef4444;--p1:#fb7185;--p2:#f59e0b;--p3:#60a5fa;
+            --sh:0 4px 24px rgba(0,0,0,.3);--r:14px;--f:"Source Sans 3",system-ui,sans-serif;--m:"JetBrains Mono",monospace}}
+          [data-theme="light"]{{--bg:#f1f5f9;--sf:#fff;--sf2:#f8fafc;--sf3:#e2e8f0;--tx:#1e293b;--mt:#64748b;--ln:#cbd5e1;--accent:#2563eb;--sh:0 4px 24px rgba(0,0,0,.08)}}
+          *{{box-sizing:border-box}}html{{scroll-behavior:smooth}}body{{margin:0;font:15px/1.65 var(--f);background:var(--bg);color:var(--tx)}}
+          a{{color:var(--accent);text-decoration:none}}a:hover{{text-decoration:underline}}
+          code,pre{{font-family:var(--m);font-size:.88em}}code{{background:var(--sf3);padding:2px 6px;border-radius:6px}}
+          pre{{background:var(--sf3);padding:14px;border-radius:10px;overflow:auto;white-space:pre-wrap;word-break:break-word}}
+          .layout{{display:grid;grid-template-columns:280px 1fr;min-height:100vh}}
+          .sidebar{{position:sticky;top:0;height:100vh;overflow:auto;padding:18px;background:var(--sf);border-right:1px solid var(--ln)}}
+          .sidebar h1{{font-size:1.1rem;margin:0 0 4px}}.sidebar>p{{color:var(--mt);font-size:.82rem;margin:0 0 14px}}
+          .content{{padding:24px 28px;max-width:1500px}}
+          .box,.card,.panel,.hero,.toolbar,.filter-bar,.action-card,.section-group{{background:var(--sf);border:1px solid var(--ln);border-radius:var(--r);box-shadow:var(--sh)}}
+          .hero{{padding:20px 22px;margin-bottom:20px}}.eyebrow{{color:var(--accent);text-transform:uppercase;letter-spacing:.1em;font-size:.7rem;font-weight:700}}
+          .meta-bar{{color:var(--mt);font-size:.8rem;margin:6px 0 0}}
+          .stats-row{{display:flex;gap:8px;margin:14px 0}}
+          .stat{{flex:1;background:var(--sf2);border:1px solid var(--ln);border-radius:10px;padding:10px;text-align:center}}
+          .stat-num{{font-size:1.5rem;font-weight:900;line-height:1}}.stat-num.danger{{color:var(--high)}}.stat-num.accent{{color:var(--accent)}}
+          .stat-label{{color:var(--mt);font-size:.75rem;margin-top:3px}}
+          .side-panel{{padding:12px;margin-top:10px;background:var(--sf2);border:1px solid var(--ln);border-radius:10px}}
+          .side-panel h3{{margin:0 0 6px;font-size:.85rem}}.side-panel summary{{cursor:pointer;font-weight:700;font-size:.85rem}}
+          .top-list{{list-style:none;padding:0;margin:0}}.top-list li{{display:flex;justify-content:space-between;padding:4px 0;border-bottom:1px solid var(--ln);font-size:.82rem}}
+          .tool-entry{{padding:8px 0;border-bottom:1px solid var(--ln)}}.tool-entry:last-of-type{{border-bottom:none}}
+          .tool-head{{display:flex;align-items:center;gap:6px;font-size:.85rem}}.tool-status{{font-weight:700;font-size:.78rem}}
+          .tool-desc{{margin:3px 0 0;font-size:.78rem;color:var(--mt);line-height:1.45}}
+          .legend{{display:grid;gap:5px;margin-top:5px}}.legend-item{{display:flex;align-items:center;gap:7px;font-size:.8rem}}
+          .legend-swatch{{width:10px;height:10px;border-radius:50%}}
+          .toolbar,.filter-bar{{padding:12px 14px;margin-bottom:14px}}
+          .toolbar-row{{display:flex;gap:8px;margin-top:8px;flex-wrap:wrap}}
+          .toolbar-row button{{background:var(--sf3);color:var(--tx);border:1px solid var(--ln);border-radius:8px;padding:7px 12px;cursor:pointer;font-weight:700;font-size:.82rem}}
+          .toolbar-row button:hover{{border-color:var(--accent)}}
+          .filters{{display:flex;gap:8px;margin-top:8px;flex-wrap:wrap}}.filters>div{{flex:1;min-width:120px}}
+          .filters label{{display:block;font-size:.72rem;color:var(--mt);margin-bottom:3px;text-transform:uppercase}}
+          .filters select,.filters input{{width:100%;background:var(--sf3);color:var(--tx);border:1px solid var(--ln);border-radius:8px;padding:7px 9px;font-size:.85rem}}
+          .result-meta{{color:var(--mt);font-size:.85rem;margin-top:8px;display:flex;gap:14px;flex-wrap:wrap}}.result-meta strong{{color:var(--tx)}}
+          .actions-grid{{display:grid;gap:8px;margin-bottom:18px}}
+          .action-card{{display:block;padding:12px 14px;text-decoration:none!important;color:var(--tx);cursor:pointer}}.action-card:hover{{border-color:var(--accent)}}
+          @keyframes highlight-pulse{{0%{{box-shadow:0 0 0 0 rgba(96,165,250,.5)}}70%{{box-shadow:0 0 0 8px rgba(96,165,250,0)}}100%{{box-shadow:0 0 0 0 rgba(96,165,250,0)}}}}.finding-highlight{{animation:highlight-pulse .8s ease 2;border-color:var(--accent)!important}}
+          .action-head{{display:flex;align-items:center;gap:8px}}
+          .section-group{{margin-bottom:20px;overflow:hidden}}
+          .section-group>summary{{cursor:pointer;padding:14px 18px;font-weight:700;display:flex;align-items:center;justify-content:space-between;list-style:none}}
+          .section-group>summary::-webkit-details-marker{{display:none}}.section-group-body{{padding:0 10px 10px}}
+          .section-count{{font-size:.82rem;color:var(--mt);font-weight:400}}
+          .card{{padding:0;margin:8px 0;overflow:hidden}}.card[hidden]{{display:none!important}}
+          details.finding-details{{display:block}}details.finding-details>summary{{list-style:none;cursor:pointer;padding:14px 18px}}
+          details.finding-details>summary::-webkit-details-marker{{display:none}}
+          .card-head{{display:flex;justify-content:space-between;gap:10px;align-items:start}}
+          .card-head h2{{margin:3px 0 0;font-size:1rem}}.kicker{{color:var(--accent);font-size:.75rem;text-transform:uppercase;letter-spacing:.08em;font-weight:700}}
+          .cat-label{{color:var(--mt);text-transform:none;letter-spacing:0;font-weight:400;margin-left:6px;font-size:.75rem}}
+          .badge-row{{display:flex;flex-wrap:wrap;gap:5px;justify-content:flex-end}}
+          .badge{{display:inline-flex;padding:3px 9px;border-radius:999px;background:color-mix(in srgb,var(--bc) 14%,transparent);color:var(--bc);border:1px solid color-mix(in srgb,var(--bc) 40%,transparent);font-weight:700;font-size:.75rem;white-space:nowrap}}
+          .meta-grid{{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin:0 18px 12px}}
+          .meta-grid>div{{background:var(--sf2);border:1px solid var(--ln);border-radius:10px;padding:8px 10px}}.ml{{display:block;color:var(--mt);font-size:.72rem;margin-bottom:2px;text-transform:uppercase}}
+          .grid{{display:grid;grid-template-columns:repeat(2,1fr);gap:10px;margin:10px 18px}}.panel{{padding:12px}}.panel h3{{margin:0 0 6px;font-size:.88rem}}
+          .md-content{{font-size:.85rem}}
+          .card-footer{{display:flex;justify-content:space-between;align-items:center;padding:8px 18px 12px;gap:10px;flex-wrap:wrap}}
+          .wiki-link{{font-size:.8rem;color:var(--accent)}}
+          .crash-box{{border-left:4px solid var(--high);background:color-mix(in srgb,var(--high) 10%,transparent);padding:12px 14px;border-radius:10px;margin-bottom:12px;font-weight:600}}
+          .skip-box{{border-left:4px solid var(--mt);background:var(--sf2);padding:10px 14px;border-radius:10px;margin-bottom:10px;color:var(--mt)}}
+          .alert-box{{border-left:4px solid var(--high);background:color-mix(in srgb,var(--high) 8%,transparent);padding:12px 14px;border-radius:10px;margin-top:10px}}
+          .warn-box{{border-left:4px solid var(--medium);background:color-mix(in srgb,var(--medium) 8%,transparent);padding:12px 14px;border-radius:10px;margin-top:10px}}
+          .clean-box{{border-left:4px solid var(--low);background:color-mix(in srgb,var(--low) 8%,transparent);padding:12px 14px;border-radius:10px;margin-top:10px;font-weight:600}}
+          .theme-toggle{{position:fixed;top:10px;right:14px;z-index:100;background:var(--sf);border:1px solid var(--ln);border-radius:8px;padding:5px 10px;cursor:pointer;color:var(--tx);font-size:.8rem;font-weight:700;box-shadow:var(--sh)}}
+          .muted{{color:var(--mt)}}.small{{font-size:.85rem}}
+          @media(max-width:1100px){{.layout{{grid-template-columns:1fr}}.sidebar{{position:static;height:auto}}.grid,.meta-grid,.filters{{grid-template-columns:1fr}}}}
+          @media print{{.sidebar,.theme-toggle,.toolbar,.filter-bar{{display:none}}.layout{{grid-template-columns:1fr}}body{{background:#fff;color:#000}}.card,.panel,.hero{{box-shadow:none;border-color:#ddd}}}}
+          </style></head><body>
+          <button class="theme-toggle" onclick="toggleTheme()">☀ / ☾</button>
+          <div class="layout">
+          <aside class="sidebar">
+            <h1>Security Report</h1>
+            <p>Solhint + Slither + Aderyn</p>
+            <div class="stats-row">
+              <div class="stat"><div class="stat-num danger">{p0p1}</div><div class="stat-label">P0/P1</div></div>
+              <div class="stat"><div class="stat-num accent">{sec_t}</div><div class="stat-label">Security</div></div>
+              <div class="stat"><div class="stat-num">{ctx_t}</div><div class="stat-label">Contexto</div></div>
+              <div class="stat"><div class="stat-num muted">{qual_t}</div><div class="stat-label">Quality</div></div>
+            </div>
+            <div class="side-panel"><h3>Ferramentas</h3>
+              <div class="tool-entry"><div class="tool-head"><strong>Solhint</strong> <span class="tool-status" style="color:{"var(--low)" if tool_status.get("Solhint")=="success" else "var(--high)" if tool_status.get("Solhint")=="crash" else "var(--mt)"}">{tool_status.get("Solhint","?")}</span> <span class="muted small">({src_counts.get("Solhint",0)})</span></div><p class="tool-desc">Linter de Solidity. Valida regras de estilo e padrões de segurança sintática sem compilar o código. Rápido e leve.</p></div>
+              <div class="tool-entry"><div class="tool-head"><strong>Slither</strong> <span class="tool-status" style="color:{"var(--low)" if tool_status.get("Slither")=="success" else "var(--high)" if tool_status.get("Slither")=="crash" else "var(--mt)"}">{tool_status.get("Slither","?")}</span> <span class="muted small">({src_counts.get("Slither",0)})</span></div><p class="tool-desc">Análise estática profunda por Trail of Bits. 93+ detectores para reentrância, delegatecall, upgrade inseguro e dezenas de outros padrões.</p></div>
+              <div class="tool-entry"><div class="tool-head"><strong>Aderyn</strong> <span class="tool-status" style="color:{"var(--low)" if tool_status.get("Aderyn")=="success" else "var(--high)" if tool_status.get("Aderyn")=="crash" else "var(--mt)"}">{tool_status.get("Aderyn","?")}</span> <span class="muted small">({src_counts.get("Aderyn",0)})</span></div><p class="tool-desc">Analisador estático em Rust por Cyfrin. Detectores complementares ao Slither com foco em padrões específicos de Solidity.</p></div>
+              <p style="margin:6px 0 0;font-size:.82rem;color:var(--mt)">Total: {total} findings</p>
+            </div>
+            <div class="side-panel"><h3>Prioridades</h3>
+              <p style="margin:0;font-size:.85rem"><strong>P0:</strong> {pc.get("P0",0)} · <strong>P1:</strong> {pc.get("P1",0)} · <strong>P2:</strong> {pc.get("P2",0)} · <strong>P3:</strong> {pc.get("P3",0)}</p>
+            </div>
+            <div class="side-panel"><h3>Prioridade operacional</h3><div class="legend">
+              <div class="legend-item"><span class="legend-swatch" style="background:var(--p0)"></span><div><strong>P0</strong> — ação imediata<br/><span class="muted" style="font-size:.75rem">Severidade Alta + Confiança Alta. Risco de perda de fundos ou takeover.</span></div></div>
+              <div class="legend-item"><span class="legend-swatch" style="background:var(--p1)"></span><div><strong>P1</strong> — segurança relevante<br/><span class="muted" style="font-size:.75rem">Severidade Alta/Média + padrão perigoso confirmado. Revise antes de deploy.</span></div></div>
+              <div class="legend-item"><span class="legend-swatch" style="background:var(--p2)"></span><div><strong>P2</strong> — requer contexto<br/><span class="muted" style="font-size:.75rem">Pode ser risco real ou decisão de design. Valide com o time antes de agir.</span></div></div>
+              <div class="legend-item"><span class="legend-swatch" style="background:var(--p3)"></span><div><strong>P3</strong> — qualidade / estilo<br/><span class="muted" style="font-size:.75rem">Sem risco de segurança. Otimização de gas, convenções, código morto.</span></div></div>
+            </div>
+            <div style="margin-top:10px;padding-top:8px;border-top:1px solid var(--ln)">
+              <p style="margin:0 0 4px;font-size:.78rem;font-weight:700">Como as ferramentas classificam</p>
+              <p style="margin:0;font-size:.75rem;color:var(--mt)"><strong>Severidade</strong> — se o bug for real, qual o estrago?<br/><strong>Confiança</strong> — qual a chance de ser bug real vs falso positivo?</p>
+              <p style="margin:6px 0 0;font-size:.73rem;color:var(--mt)">Ex: reentrancy com Sev. Alta + Conf. Alta = quase certeza de ser explorável. Mesma Sev. Alta + Conf. Baixa = parece reentrância, mas pode ter proteção não detectada.</p>
+            </div>
+            </div>
+          </aside>
+          <main class="content">
+            <section class="hero">
+              <div class="eyebrow">Solidity Security · Solhint · Slither · Aderyn</div>
+              <h1>Relatório unificado de segurança</h1>
+              <div class="meta-bar">{meta_line}</div>
+              {health_html}
+              {hero_banner}
+            </section>
+            <details class="section-group" style="margin-bottom:16px">
+              <summary>Sobre este scan <span class="section-count">(como ler este relatório)</span></summary>
+              <div class="section-group-body" style="padding:14px 18px">
+                <p style="margin:0 0 10px;color:var(--mt);font-size:.88rem">Este relatório combina <strong>3 ferramentas open-source</strong> de análise estática, cada uma com uma perspectiva diferente sobre a segurança do código Solidity.</p>
+                <div class="grid" style="margin:0">
+                  <div class="panel">
+                    <h3>Solhint — Linter</h3>
+                    <p style="font-size:.85rem;color:var(--mt)">Analisa o código-fonte sem compilar. Detecta violações de estilo, padrões de segurança sintática e práticas ruins (ex: uso de <code>tx.origin</code>, falta de visibilidade em funções). Roda em milissegundos.</p>
+                  </div>
+                  <div class="panel">
+                    <h3>Slither — Análise profunda</h3>
+                    <p style="font-size:.85rem;color:var(--mt)">Framework de Trail of Bits com 93+ detectores. Analisa o código compilado via representação intermediária (SlithIR). Encontra reentrância, delegatecall controlado, upgrades inseguros, e dezenas de outros padrões de vulnerabilidade.</p>
+                  </div>
+                  <div class="panel">
+                    <h3>Aderyn — Análise complementar</h3>
+                    <p style="font-size:.85rem;color:var(--mt)">Analisador em Rust da Cyfrin. Percorre a AST com detectores complementares ao Slither. Rápido, focado em padrões específicos de Solidity como riscos de centralização e emissão de eventos ausentes.</p>
+                  </div>
+                  <div class="panel">
+                    <h3>Como usar</h3>
+                    <p style="font-size:.85rem;color:var(--mt)">Comece pelos findings <strong>P0/P1</strong> (segurança crítica). Depois revise <strong>P2</strong> com contexto do negócio. <strong>P3</strong> é estilo e otimização — corrija quando possível, mas não bloqueia deploy. Cada finding indica a ferramenta de origem.</p>
+                  </div>
+                </div>
+              </div>
+            </details>
+            <section class="toolbar"><strong>Ações</strong><div class="toolbar-row">
+              <button onclick="expandP01()">Expandir P0/P1</button>
+              <button onclick="expandAll()">Expandir todos</button>
+              <button onclick="collapseAll()">Recolher todos</button>
+              <button onclick="resetFilters()">Limpar filtros</button>
+            </div></section>
+            <section class="filter-bar"><strong>Filtros</strong><div class="filters">
+              <div><label>Prioridade</label><select id="fp" onchange="af()">{opt(["P0","P1","P2","P3"])}</select></div>
+              <div><label>Severidade</label><select id="fs" onchange="af()">{opt(["High","Medium","Low","Informational"])}</select></div>
+              <div><label>Categoria</label><select id="fc" onchange="af()">{opt(["security","contextual","quality"])}</select></div>
+              <div><label>Ferramenta</label><select id="ft" onchange="af()">{opt(sources)}</select></div>
+              <div><label>Detector</label><select id="fd" onchange="af()">{opt(det_names)}</select></div>
+              <div><label>Contrato</label><select id="fk" onchange="af()">{opt(con_names)}</select></div>
+              <div><label>Busca</label><input id="fq" type="text" placeholder="reentrancy, proxy..." oninput="af()"/></div>
+            </div>
+            <div class="result-meta"><span>Visíveis: <strong id="vc">{total}</strong>/{total}</span><span>High: <strong id="vh">{sc.get("High",0)}</strong></span></div>
+            </section>
+            <h2>Ações prioritárias</h2>
+            <section class="actions-grid">{top_html}</section>
+
+            <details class="section-group" open>
+              <summary>Segurança <span class="section-count">({len(security_f)})</span></summary>
+              <div class="section-group-body">{sec_cards or empty}</div></details>
+            <details class="section-group">
+              <summary>Requer contexto <span class="section-count">({len(context_f)})</span></summary>
+              <div class="section-group-body">{ctx_cards or empty}</div></details>
+            <details class="section-group">
+              <summary>Qualidade / Estilo <span class="section-count">({len(quality_f)})</span></summary>
+              <div class="section-group-body">{qual_cards or empty}</div></details>
+          </main></div>
+          <script>
+          function toggleTheme(){{const t=document.documentElement.getAttribute("data-theme")==="light"?"dark":"light";document.documentElement.setAttribute("data-theme",t==="light"?"light":"");try{{localStorage.setItem("st",t)}}catch(e){{}}}}
+          try{{if(localStorage.getItem("st")==="light")document.documentElement.setAttribute("data-theme","light")}}catch(e){{}}
+          const FI=["fp","fs","fc","ft","fd","fk","fq"];
+          function gc(){{return[...document.querySelectorAll(".finding-card")]}}
+          function af(){{const v={{}};for(const id of FI){{const e=document.getElementById(id);v[id]=e?e.value:""}};const q=v.fq.toLowerCase().trim();let n=0,h=0;
+            for(const c of gc()){{const d=c.dataset;const ok=(!v.fp||d.priority===v.fp)&&(!v.fs||d.severity===v.fs)&&(!v.fc||d.category===v.fc)&&(!v.ft||d.source===v.ft)&&(!v.fd||d.detector===v.fd)&&(!v.fk||d.contract===v.fk)&&(!q||c.innerText.toLowerCase().includes(q));c.hidden=!ok;if(ok){{n++;if(d.severity==="High")h++}}}};
+            document.getElementById("vc").textContent=n;document.getElementById("vh").textContent=h;
+            const p=new URLSearchParams();for(const id of FI){{const e=document.getElementById(id);if(e&&e.value)p.set(id,e.value)}};history.replaceState(null,"",p.toString()?"#"+p:"")}}
+          function resetFilters(){{for(const id of FI){{const e=document.getElementById(id);if(e)e.value=""}};af()}}
+          function expandAll(){{for(const e of document.querySelectorAll(".finding-details"))e.open=true;for(const e of document.querySelectorAll(".section-group"))e.open=true}}
+          function collapseAll(){{for(const e of document.querySelectorAll(".finding-details"))e.open=false}}
+          function expandP01(){{for(const e of document.querySelectorAll(".section-group"))e.open=true;for(const c of gc()){{const d=c.querySelector(".finding-details");if(d)d.open=c.dataset.priority==="P0"||c.dataset.priority==="P1"}}}}
+          function goTo(id){{const el=document.getElementById(id);if(!el)return;el.hidden=false;const sg=el.closest(".section-group");if(sg)sg.open=true;const det=el.querySelector(".finding-details");if(det)det.open=true;setTimeout(()=>{{el.scrollIntoView({{behavior:"smooth",block:"center"}});el.classList.add("finding-highlight");setTimeout(()=>el.classList.remove("finding-highlight"),2000)}},100)}}
+          window.addEventListener("DOMContentLoaded",()=>{{try{{const p=new URLSearchParams(location.hash.slice(1));for(const[k,v] of p){{const e=document.getElementById(k);if(e)e.value=v}}}}catch(e){{}};af()}});
+          </script></body></html>'''
+
+          # ─── MAIN ──────────────────────────────────────────────
+          def main():
+            if len(sys.argv)<4:
+              print("Uso: python script.py <slither.json> <aderyn.json> <solhint.json> <output.html> [repo] [branch] [sha] [slither_ver] [aderyn_ver] [solhint_ver] [slither_status] [aderyn_status] [solhint_status]")
+              sys.exit(1)
+
+            slither_path,aderyn_path,solhint_path,out_path=sys.argv[1],sys.argv[2],sys.argv[3],sys.argv[4]
+            meta={"repo":sys.argv[5] if len(sys.argv)>5 else "","branch":sys.argv[6] if len(sys.argv)>6 else "",
+                  "sha":sys.argv[7] if len(sys.argv)>7 else "","slither_ver":sys.argv[8] if len(sys.argv)>8 else "",
+                  "aderyn_ver":sys.argv[9] if len(sys.argv)>9 else "","solhint_ver":sys.argv[10] if len(sys.argv)>10 else ""}
+
+            slither_status=sys.argv[11] if len(sys.argv)>11 else "success"
+            aderyn_status=sys.argv[12] if len(sys.argv)>12 else "success"
+            solhint_status=sys.argv[13] if len(sys.argv)>13 else "success"
+
+            slither_findings,slither_ok=parse_slither(slither_path)
+            aderyn_findings=parse_aderyn(aderyn_path)
+            solhint_findings=parse_solhint(solhint_path)
+
+            all_findings=slither_findings+aderyn_findings+solhint_findings
+            tool_status={"Slither":slither_status,"Aderyn":aderyn_status,"Solhint":solhint_status}
+
+            html=build_html(all_findings,tool_status,meta)
+            Path(out_path).write_text(html,encoding="utf-8")
+            print(f"HTML: {out_path} ({len(all_findings)} findings: {len(slither_findings)} Slither, {len(aderyn_findings)} Aderyn, {len(solhint_findings)} Solhint)")
+
+          if __name__=="__main__": main()
+          PYEOF
+
+      - name: Generate unified HTML report
+        shell: bash
+        run: |
+          PROJECT_DIR="${{ steps.detect.outputs.PROJECT_DIR }}"
+
+          # Ensure all JSON files exist (even if tools were skipped/crashed)
+          [ -f "$PROJECT_DIR/slither-report.json" ] || echo '{"success":false,"results":{"detectors":[]}}' > "$PROJECT_DIR/slither-report.json"
+          [ -f "$PROJECT_DIR/aderyn-report.json" ]  || echo '{}' > "$PROJECT_DIR/aderyn-report.json"
+          [ -f "$PROJECT_DIR/solhint-report.json" ] || echo '[]' > "$PROJECT_DIR/solhint-report.json"
+
+          # Ensure SARIF files exist with correct tool names for GitHub Code Scanning
+          if [ ! -f "$PROJECT_DIR/slither.sarif" ] || [ ! -s "$PROJECT_DIR/slither.sarif" ]; then
+            echo '{"version":"2.1.0","$schema":"https://raw.githubusercontent.com/oasis-tcs/sarif-spec/main/sarif-2.1/schema/sarif-schema-2.1.0.json","runs":[{"tool":{"driver":{"name":"Slither","rules":[]}},"results":[]}]}' > "$PROJECT_DIR/slither.sarif"
+          fi
+          if [ ! -f "$PROJECT_DIR/aderyn.sarif" ] || [ ! -s "$PROJECT_DIR/aderyn.sarif" ]; then
+            echo '{"version":"2.1.0","$schema":"https://raw.githubusercontent.com/oasis-tcs/sarif-spec/main/sarif-2.1/schema/sarif-schema-2.1.0.json","runs":[{"tool":{"driver":{"name":"Aderyn","rules":[]}},"results":[]}]}' > "$PROJECT_DIR/aderyn.sarif"
+          fi
+
+          if python security_report.py \
+            "$PROJECT_DIR/slither-report.json" \
+            "$PROJECT_DIR/aderyn-report.json" \
+            "$PROJECT_DIR/solhint-report.json" \
+            "$PROJECT_DIR/security-report.html" \
+            "${{ github.repository }}" \
+            "${{ github.ref_name }}" \
+            "${{ github.sha }}" \
+            "${{ steps.slither.outputs.SLITHER_VERSION || 'unknown' }}" \
+            "${{ steps.aderyn.outputs.ADERYN_VERSION || 'unknown' }}" \
+            "${{ steps.solhint.outputs.SOLHINT_VERSION || 'unknown' }}" \
+            "${{ steps.slither.outputs.SLITHER_STATUS || 'skipped' }}" \
+            "${{ steps.aderyn.outputs.ADERYN_STATUS || 'skipped' }}" \
+            "${{ steps.solhint.outputs.SOLHINT_STATUS || 'skipped' }}"; then
+            echo "HTML gerado com sucesso"
+          else
+            echo "::error::Gerador de HTML falhou. Criando relatório de fallback."
+            cat > "$PROJECT_DIR/security-report.html" <<'FALLBACK'
+          <!DOCTYPE html><html><head><meta charset="utf-8"><title>Security Report - Error</title>
+          <style>body{font-family:system-ui;background:#0a0e1a;color:#e2e8f0;padding:40px;max-width:800px;margin:0 auto}
+          .box{background:#111827;border:1px solid #1e2d4a;border-radius:14px;padding:24px;margin:20px 0}
+          .err{border-left:4px solid #ef4444;background:rgba(239,68,68,.08);padding:14px;border-radius:10px}</style></head>
+          <body><h1>Solidity Security Report</h1>
+          <div class="box"><div class="err"><strong>O gerador de relatório encontrou um erro.</strong><br>
+          Os JSONs das ferramentas foram gerados mas o processamento falhou.<br>
+          Baixe os artifacts JSON diretamente para análise manual.</div></div>
+          <div class="box"><h3>Próximos passos</h3><ul>
+          <li>Verifique os logs do pipeline para detalhes do erro</li>
+          <li>Baixe o slither-report.json nos artifacts</li>
+          <li>Reporte o problema ao time de AppSec</li></ul></div></body></html>
+          FALLBACK
+          fi
+
+      # ─── ARTIFACTS & SUMMARY ─────────────────────────────────
+      - name: Prepare artifact names
+        id: names
+        shell: bash
+        run: |
+          REF="${GITHUB_REF_NAME//\//-}"
+          echo "HTML=security-report-${REF}-${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+          echo "JSON=slither-json-${REF}-${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload HTML report
+        id: upload_html
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.names.outputs.HTML }}
+          path: ${{ steps.detect.outputs.PROJECT_DIR }}/security-report.html
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload Slither JSON
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.names.outputs.JSON }}
+          path: ${{ steps.detect.outputs.PROJECT_DIR }}/slither-report.json
+          if-no-files-found: warn
+          retention-days: 14
+
+      # ─── SARIF → GitHub Code Scanning ────────────────────────
+      - name: Upload Slither SARIF to GitHub Security
+        if: always()
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: ${{ steps.detect.outputs.PROJECT_DIR }}/slither.sarif
+          category: slither
+          wait-for-processing: false
+
+      - name: Upload Aderyn SARIF to GitHub Security
+        if: always()
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: ${{ steps.detect.outputs.PROJECT_DIR }}/aderyn.sarif
+          category: aderyn
+          wait-for-processing: false
+
+      - name: Job summary
+        if: always()
+        env:
+          PROJECT_DIR: ${{ steps.detect.outputs.PROJECT_DIR }}
+          SLITHER_STATUS: ${{ steps.slither.outputs.SLITHER_STATUS }}
+          ADERYN_STATUS: ${{ steps.aderyn.outputs.ADERYN_STATUS }}
+          SOLHINT_STATUS: ${{ steps.solhint.outputs.SOLHINT_STATUS }}
+          HTML_URL: ${{ steps.upload_html.outputs.artifact-url }}
+          HTML_NAME: ${{ steps.names.outputs.HTML }}
+        shell: bash
+        run: |
+          {
+            echo "## Solidity Security Report"
+            echo ""
+            echo "**Projeto:** \`${PROJECT_DIR}\` · **Branch:** \`${GITHUB_REF_NAME}\` · **Commit:** \`${GITHUB_SHA::8}\`"
+            echo ""
+            echo "### Status das ferramentas"
+            echo ""
+            echo "| Ferramenta | Status |"
+            echo "|------------|--------|"
+            echo "| Solhint | ${SOLHINT_STATUS:-unknown} |"
+            echo "| Slither | ${SLITHER_STATUS:-unknown} |"
+            echo "| Aderyn | ${ADERYN_STATUS:-unknown} |"
+            echo ""
+            if [ "$SLITHER_STATUS" = "crash" ] || [ "$ADERYN_STATUS" = "crash" ]; then
+              echo "> ⚠️ **Uma ou mais ferramentas falharam.** Os resultados podem estar incompletos."
+              echo ""
+            fi
+            echo "### Download"
+            echo ""
+            if [ -n "${HTML_URL}" ]; then
+              echo "- [Relatório HTML unificado](${HTML_URL})"
+            else
+              echo "- HTML: **Artifacts > ${HTML_NAME}**"
+            fi
+            echo ""
+            echo "### Code Scanning"
+            echo ""
+            echo "Os findings do Slither e Aderyn também foram enviados para a aba **Security → Code scanning alerts** deste repositório (requer repo público ou GitHub Team+)."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Pipeline notice
+        if: always()
+        env:
+          HTML_URL: ${{ steps.upload_html.outputs.artifact-url }}
+          HTML_NAME: ${{ steps.names.outputs.HTML }}
+          SLITHER_STATUS: ${{ steps.slither.outputs.SLITHER_STATUS }}
+        shell: bash
+        run: |
+          if [ "$SLITHER_STATUS" = "crash" ]; then
+            echo "::warning title=Security Scan::Slither crashou. Relatório pode estar incompleto. ${HTML_URL:-$HTML_NAME}"
+          elif [ -n "${HTML_URL}" ]; then
+            echo "::notice title=Security Report::${HTML_NAME} · ${HTML_URL}"
+          else
+            echo "::notice title=Security Report::Artifacts > ${HTML_NAME}"
+          fi
