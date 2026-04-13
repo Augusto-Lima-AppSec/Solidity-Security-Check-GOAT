@@ -165,13 +165,33 @@ jobs:
 
           echo "SOLHINT_STATUS=success" >> "$GITHUB_OUTPUT"
           if command -v solhint &>/dev/null && [ "$SOL_COUNT" -gt 0 ]; then
-            echo "$SOL_FILES" | xargs solhint -f json > solhint-report.json 2>solhint-stderr.log || true
+            # Run solhint — capture raw output (may contain non-JSON text mixed in)
+            echo "$SOL_FILES" | xargs solhint -f json > solhint-raw.txt 2>solhint-stderr.log || true
 
-            # Validate JSON output
-            if [ ! -s solhint-report.json ] || ! python3 -c "import json;json.load(open('solhint-report.json'))" 2>/dev/null; then
-              echo '[]' > solhint-report.json
-              echo "::warning::Solhint produziu output inválido"
-            fi
+            # Extract valid JSON from raw output (Solhint may print warnings/errors to stdout)
+            python3 << 'PYSOLHINT'
+          import json, sys
+          try:
+            raw = open('solhint-raw.txt').read()
+          except:
+            json.dump([], open('solhint-report.json','w')); sys.exit(0)
+          # Try direct parse
+          try:
+            d = json.loads(raw)
+            json.dump(d, open('solhint-report.json','w'))
+            print(f'Solhint: {len(d)} entries (direct parse)'); sys.exit(0)
+          except: pass
+          # Try to find JSON array in raw output
+          start, end = raw.find('['), raw.rfind(']')
+          if start >= 0 and end > start:
+            try:
+              d = json.loads(raw[start:end+1])
+              json.dump(d, open('solhint-report.json','w'))
+              print(f'Solhint: {len(d)} entries (extracted)'); sys.exit(0)
+            except: pass
+          json.dump([], open('solhint-report.json','w'))
+          print('Solhint: output nao parseavel, fallback vazio')
+          PYSOLHINT
 
             SOLHINT_VER=$(solhint --version 2>/dev/null || echo "unknown")
             echo "SOLHINT_VERSION=$SOLHINT_VER" >> "$GITHUB_OUTPUT"
