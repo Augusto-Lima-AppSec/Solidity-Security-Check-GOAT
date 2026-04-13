@@ -137,21 +137,15 @@ jobs:
           cd "${{ steps.detect.outputs.PROJECT_DIR }}"
           npm install -g solhint 2>/dev/null || true
 
-          # Find .sol files: try contracts/, src/, or any dir with .sol
-          SOL_GLOB=""
-          for dir in contracts src; do
-            if [ -d "$dir" ] && find "$dir" -name "*.sol" -maxdepth 5 | head -1 | grep -q .; then
-              SOL_GLOB="$dir/**/*.sol"
-              break
-            fi
-          done
-          if [ -z "$SOL_GLOB" ]; then
-            FOUND_SOL=$(find . -name "*.sol" -not -path "*/node_modules/*" -not -path "*/artifacts/*" -not -path "*/cache/*" -maxdepth 5 | head -1)
-            if [ -n "$FOUND_SOL" ]; then
-              SOL_DIR=$(dirname "$FOUND_SOL" | sed 's|^\./||' | cut -d/ -f1)
-              SOL_GLOB="$SOL_DIR/**/*.sol"
-            fi
-          fi
+          # Find .sol files (exclude node_modules, artifacts, cache, test)
+          SOL_FILES=$(find . -name "*.sol" \
+            -not -path "*/node_modules/*" \
+            -not -path "*/artifacts/*" \
+            -not -path "*/cache/*" \
+            -not -path "*/typechain*/*" \
+            -maxdepth 6 2>/dev/null | sort)
+          SOL_COUNT=$(echo "$SOL_FILES" | grep -c "\.sol$" || echo "0")
+          echo "Encontrados $SOL_COUNT arquivos .sol"
 
           if [ ! -f ".solhint.json" ]; then
             cat > .solhint.json <<'SOLHINTCFG'
@@ -170,9 +164,8 @@ jobs:
           fi
 
           echo "SOLHINT_STATUS=success" >> "$GITHUB_OUTPUT"
-          if command -v solhint &>/dev/null && [ -n "$SOL_GLOB" ]; then
-            echo "Solhint analisando: $SOL_GLOB"
-            solhint "$SOL_GLOB" -f json > solhint-report.json 2>solhint-stderr.log || true
+          if command -v solhint &>/dev/null && [ "$SOL_COUNT" -gt 0 ]; then
+            echo "$SOL_FILES" | xargs solhint -f json > solhint-report.json 2>solhint-stderr.log || true
 
             # Validate JSON output
             if [ ! -s solhint-report.json ] || ! python3 -c "import json;json.load(open('solhint-report.json'))" 2>/dev/null; then
@@ -481,17 +474,18 @@ jobs:
             try:
               findings=[]
               idx=1
-              for file_result in raw:
-                try:
-                  if not isinstance(file_result,dict): continue
-                  filepath=file_result.get("filePath","") or ""
-                  reports=file_result.get("reports",file_result.get("messages",file_result.get("errorCount",[])))
-                  if not isinstance(reports,list): continue
-                  for r in reports:
+              # Detect format: v6 flat (each entry is a finding) vs v5 nested (each entry has reports)
+              is_flat=len(raw)>0 and isinstance(raw[0],dict) and "ruleId" in raw[0] and "reports" not in raw[0]
+
+              if is_flat:
+                # Solhint v6+: flat array [{filePath, line, severity:"Warning", message, ruleId}]
+                for r in raw:
+                  try:
                     if not isinstance(r,dict): continue
-                    sev_num=r.get("severity",1)
-                    sev="High" if sev_num>=3 else "Medium" if sev_num==2 else "Informational"
-                    rule=r.get("ruleId",r.get("rule","unknown")) or "unknown"
+                    filepath=r.get("filePath","") or ""
+                    sev_str=(r.get("severity","") or "").lower()
+                    sev="Medium" if sev_str in ("error","err") else "Informational"
+                    rule=r.get("ruleId","unknown") or "unknown"
                     msg=r.get("message","")
                     line=r.get("line",0)
                     loc=f"{filepath}:{line}" if filepath and line else filepath or "-"
@@ -504,7 +498,33 @@ jobs:
                       "cat_label":"Linter","category":"quality","priority":"P3",
                       "wiki":"","source":"Solhint"})
                     idx+=1
-                except: continue
+                  except: continue
+              else:
+                # Solhint v5 and earlier: nested [{filePath, reports:[{severity:number, ...}]}]
+                for file_result in raw:
+                  try:
+                    if not isinstance(file_result,dict): continue
+                    filepath=file_result.get("filePath","") or ""
+                    reports=file_result.get("reports",file_result.get("messages",[]))
+                    if not isinstance(reports,list): continue
+                    for r in reports:
+                      if not isinstance(r,dict): continue
+                      sev_num=r.get("severity",1)
+                      sev="High" if sev_num>=3 else "Medium" if sev_num==2 else "Informational"
+                      rule=r.get("ruleId",r.get("rule","unknown")) or "unknown"
+                      msg=r.get("message","")
+                      line=r.get("line",0)
+                      loc=f"{filepath}:{line}" if filepath and line else filepath or "-"
+                      contract="-"
+                      m=re.search(r"([A-Za-z_]\w*)\.sol",filepath)
+                      if m: contract=m.group(1)
+                      findings.append({"id":idx,"detector":rule,"severity":sev,"confidence":"High",
+                        "contract":contract,"function":"-","location":loc,"description":msg,
+                        "markdown_html":"","why":msg,"fix":["Seguir a regra indicada pelo linter."],
+                        "cat_label":"Linter","category":"quality","priority":"P3",
+                        "wiki":"","source":"Solhint"})
+                      idx+=1
+                  except: continue
               return findings
             except: return []
 
@@ -616,7 +636,7 @@ jobs:
 
             return f'''<!DOCTYPE html>
           <html lang="pt-BR"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
-          <title>Solidity Security Report</title>
+          <title>Trace Security · Solidity Report</title>
           <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;700&family=Source+Sans+3:wght@400;600;700;900&display=swap" rel="stylesheet"/>
           <style>
           :root{{--bg:#0a0e1a;--sf:#111827;--sf2:#1a2236;--sf3:#0f172a;--tx:#e2e8f0;--mt:#8896b3;--ln:#1e2d4a;--accent:#60a5fa;
@@ -630,6 +650,7 @@ jobs:
           .layout{{display:grid;grid-template-columns:280px 1fr;min-height:100vh}}
           .sidebar{{position:sticky;top:0;height:100vh;overflow:auto;padding:18px;background:var(--sf);border-right:1px solid var(--ln)}}
           .sidebar h1{{font-size:1.1rem;margin:0 0 4px}}.sidebar>p{{color:var(--mt);font-size:.82rem;margin:0 0 14px}}
+          .sidebar-logo{{display:block;width:100%;max-height:56px;margin:0 0 14px;object-fit:contain;border-radius:8px}}
           .content{{padding:24px 28px;max-width:1500px}}
           .box,.card,.panel,.hero,.toolbar,.filter-bar,.action-card,.section-group{{background:var(--sf);border:1px solid var(--ln);border-radius:var(--r);box-shadow:var(--sh)}}
           .hero{{padding:20px 22px;margin-bottom:20px}}.eyebrow{{color:var(--accent);text-transform:uppercase;letter-spacing:.1em;font-size:.7rem;font-weight:700}}
@@ -689,8 +710,9 @@ jobs:
           <button class="theme-toggle" onclick="toggleTheme()">☀ / ☾</button>
           <div class="layout">
           <aside class="sidebar">
-            <h1>Security Report</h1>
-            <p>Solhint + Slither + Aderyn</p>
+            {'<img src="'+escape(meta.get("logo_url",""))+'" alt="Logo" class="sidebar-logo"/>' if meta.get("logo_url") else ""}
+            <h1>Trace Security</h1>
+            <p>Solidity Security Check · Solhint + Slither + Aderyn</p>
             <div class="stats-row">
               <div class="stat"><div class="stat-num danger">{p0p1}</div><div class="stat-label">P0/P1</div></div>
               <div class="stat"><div class="stat-num accent">{sec_t}</div><div class="stat-label">Security</div></div>
@@ -721,8 +743,8 @@ jobs:
           </aside>
           <main class="content">
             <section class="hero">
-              <div class="eyebrow">Solidity Security · Solhint · Slither · Aderyn</div>
-              <h1>Relatório unificado de segurança</h1>
+              <div class="eyebrow">Trace Security · Solidity · Solhint + Slither + Aderyn</div>
+              <h1>Relatório de segurança</h1>
               <div class="meta-bar">{meta_line}</div>
               {health_html}
               {hero_banner}
@@ -812,6 +834,7 @@ jobs:
             slither_status=sys.argv[11] if len(sys.argv)>11 else "success"
             aderyn_status=sys.argv[12] if len(sys.argv)>12 else "success"
             solhint_status=sys.argv[13] if len(sys.argv)>13 else "success"
+            meta["logo_url"]=sys.argv[14] if len(sys.argv)>14 else ""
 
             slither_findings,slither_ok=parse_slither(slither_path)
             aderyn_findings=parse_aderyn(aderyn_path)
@@ -858,7 +881,8 @@ jobs:
             "${{ steps.solhint.outputs.SOLHINT_VERSION || 'unknown' }}" \
             "${{ steps.slither.outputs.SLITHER_STATUS || 'skipped' }}" \
             "${{ steps.aderyn.outputs.ADERYN_STATUS || 'skipped' }}" \
-            "${{ steps.solhint.outputs.SOLHINT_STATUS || 'skipped' }}"; then
+            "${{ steps.solhint.outputs.SOLHINT_STATUS || 'skipped' }}" \
+            "https://media.licdn.com/dms/image/v2/D4D3DAQFmpsqpMSBfgQ/image-scale_191_1128/image-scale_191_1128/0/1730134727501/tracefinance_cover?e=2147483647&v=beta&t=uyCVMa5yL1A0ZGeGM7CzXvSh0nZSQ0YOQWgrPkXpvOc"; then
             echo "HTML gerado com sucesso"
           else
             echo "::error::Gerador de HTML falhou. Criando relatório de fallback."
