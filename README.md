@@ -15,6 +15,10 @@ Validate the Trace Security pipeline (Solhint + Slither + Aderyn) against known 
 | `WeakLottery.sol` | Weak PRNG, calls-loop (DoS), locked ether, tautology, write-after-write |
 | `UnsafeProxy.sol` | Controlled delegatecall, unprotected upgrade, suicidal (selfdestruct) |
 
+
+
+
+
 ## Setup
 
 ```bash
